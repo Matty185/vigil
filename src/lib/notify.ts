@@ -1,6 +1,17 @@
 import twilio from "twilio";
 import { Resend } from "resend";
 
+// Resend's shared test domain — works with no setup, but only delivers to the
+// account owner's own verified email until a custom sending domain is verified.
+const FROM_EMAIL = process.env.RESEND_FROM_EMAIL || "Vigil <onboarding@resend.dev>";
+
+const whatsappConfigured = Boolean(
+  process.env.TWILIO_ACCOUNT_SID &&
+    process.env.TWILIO_AUTH_TOKEN &&
+    process.env.TWILIO_WHATSAPP_FROM &&
+    process.env.NOTIFY_WHATSAPP_TO
+);
+
 function getTwilio() {
   return twilio(process.env.TWILIO_ACCOUNT_SID, process.env.TWILIO_AUTH_TOKEN);
 }
@@ -10,6 +21,7 @@ function getResend() {
 }
 
 export async function sendWhatsApp(message: string): Promise<void> {
+  if (!whatsappConfigured) return;
   await getTwilio().messages.create({
     from: process.env.TWILIO_WHATSAPP_FROM!,
     to: process.env.NOTIFY_WHATSAPP_TO!,
@@ -19,7 +31,7 @@ export async function sendWhatsApp(message: string): Promise<void> {
 
 export async function sendEmail(subject: string, body: string): Promise<void> {
   await getResend().emails.send({
-    from: "Vigil <alerts@vigil.app>",
+    from: FROM_EMAIL,
     to: process.env.NOTIFY_EMAIL_TO!,
     subject,
     text: body,

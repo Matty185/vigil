@@ -4,6 +4,21 @@ import { diagnoseFault } from "@/lib/claude";
 import { fetchDeploymentLogs, triggerRedeploy } from "@/lib/vercel-api";
 import { notifyDown, notifyUp } from "@/lib/notify";
 
+type Db = ReturnType<typeof createAdminClient>;
+
+async function getOpenIncident(db: Db, clientId: string) {
+  const { data } = await db
+    .from("incidents")
+    .select("id, started_at")
+    .eq("client_id", clientId)
+    .is("resolved_at", null)
+    .order("started_at", { ascending: false })
+    .limit(1)
+    .single();
+
+  return data;
+}
+
 export async function POST(req: NextRequest) {
   // Verify webhook secret
   const secret = req.headers.get("x-webhook-secret");
@@ -38,24 +53,30 @@ export async function POST(req: NextRequest) {
   }
 
   if (isDown) {
-    // Fetch logs and diagnose
-    let logs = "No Vercel logs available.";
-    let redeployed = false;
+    // Only redeploy/diagnose/notify once per incident — repeat "down" pings while
+    // already down (flapping monitor, retried webhooks) just log the check.
+    const openIncident = await getOpenIncident(db, client.id);
 
-    if (client.vercel_project_id && client.vercel_token) {
-      logs = await fetchDeploymentLogs(client.vercel_project_id, client.vercel_token);
-      redeployed = await triggerRedeploy(client.vercel_project_id, client.vercel_token);
+    if (!openIncident) {
+      let logs = "No Vercel logs available.";
+      let redeployed = false;
+
+      if (client.vercel_project_id && client.vercel_token) {
+        logs = await fetchDeploymentLogs(client.vercel_project_id, client.vercel_token);
+        redeployed = await triggerRedeploy(client.vercel_project_id, client.vercel_token);
+      }
+
+      const diagnosis = await diagnoseFault(client.name, client.url, logs);
+
+      await db.from("incidents").insert({
+        client_id: client.id,
+        diagnosis,
+        action_taken: redeployed ? "Vercel redeploy triggered" : null,
+        redeployed,
+      });
+
+      await notifyDown(client.name, client.url, diagnosis, redeployed);
     }
-
-    const diagnosis = await diagnoseFault(client.name, client.url, logs);
-
-    // Log incident
-    await db.from("incidents").insert({
-      client_id: client.id,
-      diagnosis,
-      action_taken: redeployed ? "Vercel redeploy triggered" : null,
-      redeployed,
-    });
 
     // Log check
     await db.from("checks").insert({
@@ -63,20 +84,10 @@ export async function POST(req: NextRequest) {
       status: "down",
       error_message: body.alertDetails ?? null,
     });
-
-    await notifyDown(client.name, client.url, diagnosis, redeployed);
   }
 
   if (isUp) {
-    // Resolve open incident
-    const { data: openIncident } = await db
-      .from("incidents")
-      .select("id, started_at")
-      .eq("client_id", client.id)
-      .is("resolved_at", null)
-      .order("started_at", { ascending: false })
-      .limit(1)
-      .single();
+    const openIncident = await getOpenIncident(db, client.id);
 
     if (openIncident) {
       const durationMs =
